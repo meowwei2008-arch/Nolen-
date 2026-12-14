@@ -40,7 +40,7 @@ jobs:
           find . -maxdepth 1 -type f \( -iname '*.jpg' -o -iname '*.png' -o -iname '*.webp' -o -iname '*.jpeg' \) -exec cp {} "$BUILD/www/" \;
           cd "$BUILD"
           npm init -y
-          npm install --save-exact @capacitor/core@7 @capacitor/android@7 @capacitor/cli@7 @capacitor-community/text-to-speech@6 @capacitor/filesystem@7 @capacitor/share@7
+          npm install --save-exact @capacitor/core@7 @capacitor/android@7 @capacitor/cli@7 @capacitor-community/text-to-speech@6
           cat > capacitor.config.json <<'EOF'
           {"appId":"io.github.meowwei2008.nolen","appName":"英中單字卡","webDir":"www","android":{"adjustMarginsForEdgeToEdge":"auto","allowMixedContent":false}}
           EOF
@@ -48,10 +48,19 @@ jobs:
           (() => {
             const cap = window.Capacitor;
             if (!cap || !cap.isNativePlatform()) return;
-            const plugin = name => cap.registerPlugin(name);
+            const plugin = name => cap.Plugins?.[name] || (typeof cap.registerPlugin === 'function' ? cap.registerPlugin(name) : null);
+            window.VocabNative = {
+              async saveFile(filename, mime, content) {
+                try {
+                  const backup = plugin('NolenBackup');
+                  if (!backup) throw new Error('原生備份插件未載入');
+                  const result = await backup.saveFile({filename:String(filename), mime:String(mime), content:String(content)});
+                  if (result.saved) alert('檔案已儲存：' + filename);
+                } catch (e) { alert('匯出失敗：' + (e?.message || e)); }
+              }
+            };
             const tts = plugin('TextToSpeech');
-            const fs = plugin('Filesystem');
-            const share = plugin('Share');
+            if (!tts) { console.error('Native TTS plugin missing'); return; }
             let voices = [], generation = 0, pending = Promise.resolve();
             class Utterance {
               constructor(text) {
@@ -83,15 +92,6 @@ jobs:
             };
             Object.defineProperty(window, 'SpeechSynthesisUtterance', {configurable:true,value:Utterance});
             Object.defineProperty(window, 'speechSynthesis', {configurable:true,value:speech});
-            window.VocabNative = {
-              async saveFile(filename, mime, content) {
-                try {
-                  const safe = String(filename).replace(/[\\/]/g, '_');
-                  const result = await fs.writeFile({path:safe, data:String(content), directory:'CACHE', encoding:'utf8'});
-                  await share.share({title:safe, files:[result.uri], dialogTitle:'儲存或分享備份'});
-                } catch (e) { alert('匯出失敗：' + (e?.message || e)); }
-              }
-            };
           })();
           EOF
           node --check www/android-bridge.js
@@ -105,6 +105,74 @@ jobs:
           p.write_text(html, encoding='utf-8')
           PY
           npx cap add android
+          JAVA_DIR=android/app/src/main/java/io/github/meowwei2008/nolen
+          mkdir -p "$JAVA_DIR"
+          cat > "$JAVA_DIR/MainActivity.java" <<'EOF'
+          package io.github.meowwei2008.nolen;
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+          public class MainActivity extends BridgeActivity {
+              @Override public void onCreate(Bundle state) {
+                  registerPlugin(NolenBackupPlugin.class);
+                  super.onCreate(state);
+              }
+          }
+          EOF
+          cat > "$JAVA_DIR/NolenBackupPlugin.java" <<'EOF'
+          package io.github.meowwei2008.nolen;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import androidx.activity.result.ActivityResult;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.ActivityCallback;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import java.io.OutputStream;
+          import java.nio.charset.StandardCharsets;
+
+          @CapacitorPlugin(name = "NolenBackup")
+          public class NolenBackupPlugin extends Plugin {
+              private boolean busy = false;
+              @PluginMethod
+              public void saveFile(PluginCall call) {
+                  if (busy) { call.reject("已有儲存作業進行中"); return; }
+                  String filename = call.getString("filename");
+                  String content = call.getString("content");
+                  String mime = call.getString("mime", "application/octet-stream");
+                  if (filename == null || content == null) { call.reject("缺少檔名或內容"); return; }
+                  Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                  intent.addCategory(Intent.CATEGORY_OPENABLE);
+                  intent.setType(mime.split(";", 2)[0]);
+                  intent.putExtra(Intent.EXTRA_TITLE, filename);
+                  busy = true;
+                  try { startActivityForResult(call, intent, "onFileChosen"); }
+                  catch (Exception e) { busy = false; call.reject("無法開啟儲存介面", e); }
+              }
+              @ActivityCallback
+              private void onFileChosen(PluginCall call, ActivityResult result) {
+                  busy = false;
+                  if (call == null) return;
+                  JSObject response = new JSObject();
+                  if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null) {
+                      response.put("saved", false);
+                      call.resolve(response);
+                      return;
+                  }
+                  Uri uri = result.getData().getData();
+                  if (uri == null) { call.reject("無法取得儲存位置"); return; }
+                  try (OutputStream out = getContext().getContentResolver().openOutputStream(uri, "wt")) {
+                      if (out == null) throw new IllegalStateException("無法開啟檔案");
+                      out.write(call.getString("content", "").getBytes(StandardCharsets.UTF_8));
+                      out.flush();
+                  } catch (Exception e) { call.reject("寫入檔案失敗", e); return; }
+                  response.put("saved", true);
+                  call.resolve(response);
+              }
+          }
+          EOF
           python3 - <<'PY'
           from pathlib import Path
           import xml.etree.ElementTree as ET
@@ -119,6 +187,16 @@ jobs:
               ET.SubElement(intent,'action',{ns+'name':'android.intent.action.TTS_SERVICE'})
           root.write(p,encoding='utf-8',xml_declaration=True)
           PY
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p = Path('android/app/build.gradle')
+          s = p.read_text()
+          s, a = re.subn(r'versionCode\s+\d+', 'versionCode 2', s, count=1)
+          s, b = re.subn(r'versionName\s+["\'][^"\']+["\']', 'versionName "1.6.31-android.2"', s, count=1)
+          assert a == b == 1
+          p.write_text(s)
+          PY
           npx cap sync android
       - name: Compile and verify debug APK
         shell: bash
@@ -131,9 +209,9 @@ jobs:
           test -s "$APK"
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK"
           mkdir -p "$GITHUB_WORKSPACE/apk-output"
-          cp "$APK" "$GITHUB_WORKSPACE/apk-output/Nolen-Android-test.apk"
+          cp "$APK" "$GITHUB_WORKSPACE/apk-output/Nolen-Android-backup-fix.apk"
       - uses: actions/upload-artifact@v4
         with:
-          name: Nolen-Android-test
-          path: apk-output/Nolen-Android-test.apk
+          name: Nolen-Android-backup-fix
+          path: apk-output/Nolen-Android-backup-fix.apk
           if-no-files-found: error
