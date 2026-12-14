@@ -1,7 +1,7 @@
 name: Build Nolen Android APK
 on:
   push:
-    branches: [android-apk]
+    branches: [android-apk, discipline-integration]
   workflow_dispatch:
 permissions:
   contents: read
@@ -29,6 +29,8 @@ jobs:
           sdkmanager --version
           test -f "$ANDROID_HOME/platforms/android-35/android.jar"
           test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
+      - name: Test discipline core
+        run: node discipline-native/test-core.cjs
       - name: Prepare existing website and Capacitor
         shell: bash
         run: |
@@ -192,11 +194,12 @@ jobs:
           import re
           p = Path('android/app/build.gradle')
           s = p.read_text()
-          s, a = re.subn(r'versionCode\s+\d+', 'versionCode 2', s, count=1)
-          s, b = re.subn(r'versionName\s+["\'][^"\']+["\']', 'versionName "1.6.31-android.2"', s, count=1)
+          s, a = re.subn(r'versionCode\s+\d+', 'versionCode 3', s, count=1)
+          s, b = re.subn(r'versionName\s+["\'][^"\']+["\']', 'versionName "1.6.31-discipline.3"', s, count=1)
           assert a == b == 1
           p.write_text(s)
           PY
+          python3 "$GITHUB_WORKSPACE/discipline-native/install.py" android "$GITHUB_WORKSPACE/discipline-native"
           npx cap sync android
       - name: Compile and verify debug APK
         shell: bash
@@ -209,9 +212,9 @@ jobs:
           test -s "$APK"
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK"
           mkdir -p "$GITHUB_WORKSPACE/apk-output"
-          cp "$APK" "$GITHUB_WORKSPACE/apk-output/Nolen-Android-backup-fix.apk"
+          cp "$APK" "$GITHUB_WORKSPACE/apk-output/Nolen-Discipline-experimental.apk"
       - uses: actions/upload-artifact@v4
         with:
-          name: Nolen-Android-backup-fix
-          path: apk-output/Nolen-Android-backup-fix.apk
+          name: Nolen-Discipline-experimental
+          path: apk-output/Nolen-Discipline-experimental.apk
           if-no-files-found: error
