@@ -1,0 +1,131 @@
+name: Build Nolen Android APK
+on:
+  push:
+    branches: [android-apk]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Prepare existing website and Capacitor
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nolen-android/www"
+          BUILD="$RUNNER_TEMP/nolen-android"
+          cp index.html manifest.webmanifest service-worker.js "$BUILD/www/"
+          cp -r icons "$BUILD/www/"
+          find . -maxdepth 1 -type f \( -iname '*.jpg' -o -iname '*.png' -o -iname '*.webp' -o -iname '*.jpeg' \) -exec cp {} "$BUILD/www/" \;
+          cd "$BUILD"
+          npm init -y
+          npm install --save-exact @capacitor/core@7 @capacitor/android@7 @capacitor/cli@7 @capacitor-community/text-to-speech@6 @capacitor/filesystem@7 @capacitor/share@7
+          cat > capacitor.config.json <<'EOF'
+          {"appId":"io.github.meowwei2008.nolen","appName":"英中單字卡","webDir":"www","android":{"adjustMarginsForEdgeToEdge":"auto","allowMixedContent":false}}
+          EOF
+          cat > www/android-bridge.js <<'EOF'
+          (() => {
+            const cap = window.Capacitor;
+            if (!cap || !cap.isNativePlatform()) return;
+            const plugin = name => cap.registerPlugin(name);
+            const tts = plugin('TextToSpeech');
+            const fs = plugin('Filesystem');
+            const share = plugin('Share');
+            let voices = [], generation = 0, pending = Promise.resolve();
+            class Utterance {
+              constructor(text) {
+                Object.assign(this, {text:String(text), lang:'en-US', rate:1, pitch:1, volume:1, voice:null, onend:null, onerror:null});
+              }
+            }
+            tts.getSupportedVoices().then(r => {voices = r.voices || [];}).catch(console.warn);
+            const speech = {
+              getVoices: () => voices,
+              cancel() {
+                generation++;
+                pending = tts.stop().catch(() => {});
+              },
+              speak(u) {
+                const token = ++generation;
+                pending.then(async () => {
+                  if (token !== generation) return;
+                  const opts = {text:u.text, lang:u.lang, rate:u.rate, pitch:u.pitch, volume:u.volume};
+                  const index = voices.indexOf(u.voice);
+                  if (index >= 0) opts.voice = index;
+                  try {
+                    await tts.speak(opts);
+                    if (token === generation) u.onend?.({type:'end'});
+                  } catch (error) {
+                    if (token === generation) u.onerror?.({error:String(error?.message || error)});
+                  }
+                });
+              }
+            };
+            Object.defineProperty(window, 'SpeechSynthesisUtterance', {configurable:true,value:Utterance});
+            Object.defineProperty(window, 'speechSynthesis', {configurable:true,value:speech});
+            window.VocabNative = {
+              async saveFile(filename, mime, content) {
+                try {
+                  const safe = String(filename).replace(/[\\/]/g, '_');
+                  const result = await fs.writeFile({path:safe, data:String(content), directory:'CACHE', encoding:'utf8'});
+                  await share.share({title:safe, files:[result.uri], dialogTitle:'儲存或分享備份'});
+                } catch (e) { alert('匯出失敗：' + (e?.message || e)); }
+              }
+            };
+          })();
+          EOF
+          node --check www/android-bridge.js
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('www/index.html')
+          html = p.read_text(encoding='utf-8')
+          assert '</head>' in html
+          html = html.replace('</head>', '<script src="./android-bridge.js"></script>\n</head>', 1)
+          html = html.replace("if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol))", "if (!window.Capacitor?.isNativePlatform() && 'serviceWorker' in navigator && /^https?:$/.test(location.protocol))")
+          p.write_text(html, encoding='utf-8')
+          PY
+          npx cap add android
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          p = Path('android/app/src/main/AndroidManifest.xml')
+          ET.register_namespace('android','http://schemas.android.com/apk/res/android')
+          root = ET.parse(p)
+          q = root.getroot().find('queries')
+          if q is None: q = ET.SubElement(root.getroot(),'queries')
+          ns = '{http://schemas.android.com/apk/res/android}'
+          if not any(e.get(ns+'name') == 'android.intent.action.TTS_SERVICE' for e in q.iter('action')):
+              intent = ET.SubElement(q,'intent')
+              ET.SubElement(intent,'action',{ns+'name':'android.intent.action.TTS_SERVICE'})
+          root.write(p,encoding='utf-8',xml_declaration=True)
+          PY
+          npx cap sync android
+      - name: Compile and verify debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/nolen-android/android"
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          test -s "$APK"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK"
+          mkdir -p "$GITHUB_WORKSPACE/apk-output"
+          cp "$APK" "$GITHUB_WORKSPACE/apk-output/Nolen-Android-test.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nolen-Android-test
+          path: apk-output/Nolen-Android-test.apk
+          if-no-files-found: error
