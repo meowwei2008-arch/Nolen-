@@ -16,7 +16,7 @@ public class NolenDisciplinePlugin extends Plugin {
    if(!getContext().getSharedPreferences("discipline",0).edit().putString("snapshot",raw).commit())throw new IllegalStateException("storage");
    AccessibilityManager m=(AccessibilityManager)getContext().getSystemService(Context.ACCESSIBILITY_SERVICE);
    boolean enabled=false; for(AccessibilityServiceInfo i:m.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK))if(i.getResolveInfo().serviceInfo.packageName.equals(getContext().getPackageName())&&i.getResolveInfo().serviceInfo.name.endsWith("NolenBlockService"))enabled=true;
-   JSObject r=new JSObject();r.put("enabled",enabled);call.resolve(r);
+   JSObject r=new JSObject();r.put("enabled",enabled);r.put("alive",NolenBlockService.connected && android.os.SystemClock.elapsedRealtime()-NolenBlockService.heartbeat<5000);r.put("blocks",NolenBlockService.blocks);r.put("lastError",NolenBlockService.lastError);call.resolve(r);
   }catch(Exception e){call.reject("Invalid discipline snapshot",e);}
  }
  @PluginMethod public void openSettings(PluginCall c){try{getActivity().startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));c.resolve();}catch(Exception e){c.reject("無法開啟設定",e);}}

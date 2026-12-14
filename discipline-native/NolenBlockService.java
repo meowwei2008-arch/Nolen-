@@ -6,17 +6,17 @@ import android.os.*;
 import android.provider.Settings;
 import android.telecom.TelecomManager;
 import android.view.accessibility.AccessibilityEvent;
-import android.widget.Toast;
 import org.json.*;
 import java.text.SimpleDateFormat;
 import java.util.*;
 public class NolenBlockService extends AccessibilityService {
- private final Handler h=new Handler(Looper.getMainLooper()); private String foreground=""; private long lastAction=0;
- private final Runnable tick=new Runnable(){public void run(){enforce();h.postDelayed(this,1500);}};
- @Override protected void onServiceConnected(){h.removeCallbacks(tick);h.post(tick);}
- @Override public void onAccessibilityEvent(AccessibilityEvent e){if(e.getEventType()==AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED&&e.getPackageName()!=null){foreground=e.getPackageName().toString();enforce();}}
+ private final Handler h=new Handler(Looper.getMainLooper()); private String foreground=""; private long lastAction=-2000;
+ static volatile long heartbeat=0; static volatile boolean connected=false; static volatile int blocks=0; static volatile String lastError="";
+ private final Runnable tick=new Runnable(){public void run(){heartbeat=SystemClock.elapsedRealtime();enforce();h.postDelayed(this,500);}};
+ @Override protected void onServiceConnected(){connected=true;heartbeat=SystemClock.elapsedRealtime();foreground="";lastAction=-2000;h.removeCallbacks(tick);h.post(tick);}
+ @Override public void onAccessibilityEvent(AccessibilityEvent e){if(e.getEventType()==AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED&&e.getPackageName()!=null){String p=e.getPackageName().toString(); if(!p.equals(foreground)){foreground=p;lastAction=-2000;} enforce();}}
  @Override public void onInterrupt(){}
- @Override public void onDestroy(){h.removeCallbacks(tick);super.onDestroy();}
+ @Override public void onDestroy(){connected=false;heartbeat=0;h.removeCallbacks(tick);super.onDestroy();}
  private boolean exempt(String p){
   if(p.equals(getPackageName())||p.equals("android")||p.equals("com.android.systemui")||p.equals("com.android.settings")||p.contains("permissioncontroller")||p.equals("com.android.phone")||p.equals("com.android.server.telecom"))return true;
   ResolveInfo home=getPackageManager().resolveActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),0);if(home!=null&&home.activityInfo!=null&&p.equals(home.activityInfo.packageName))return true;
@@ -31,5 +31,5 @@ public class NolenBlockService extends AccessibilityService {
   if(rules!=null)for(int i=0;i<rules.length();i++){JSONObject r=rules.getJSONObject(i);if(!r.optBoolean("enabled")||!r.optBoolean("eligible")||known.contains(r.optString("id")+":"+day)||time.compareTo(r.optString("time","99:99"))<0)continue;JSONArray days=r.optJSONArray("days");if(days!=null)for(int j=0;j<days.length();j++)if(days.optInt(j,-1)==weekday&&matches(r,p))return true;}
   return false;
  }
- private void enforce(){try{String p=foreground;if(p.isEmpty()||exempt(p)||!blocked(p))return;long now=SystemClock.elapsedRealtime();if(now-lastAction<2000)return;lastAction=now;if(performGlobalAction(GLOBAL_ACTION_HOME))Toast.makeText(this,"批鬥尚未達標，請開啟 Nolen",Toast.LENGTH_SHORT).show();}catch(Exception ignored){/* Fail open if snapshot/system is unavailable. */}}
+ private void enforce(){try{String p=foreground;if(p.isEmpty()||exempt(p)||!blocked(p))return;long now=SystemClock.elapsedRealtime();if(now-lastAction<750)return;lastAction=now;if(performGlobalAction(GLOBAL_ACTION_HOME)){blocks++;lastError="";}else lastError="HOME action rejected";}catch(Exception e){lastError=e.getClass().getSimpleName();/* Fail open if snapshot/system is unavailable. */}}
 }
