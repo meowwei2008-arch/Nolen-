@@ -18,9 +18,14 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - uses: android-actions/setup-android@v3
-      - name: Install Android SDK
-        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Check and install required Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v sdkmanager
+          sdkmanager --version
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'platform-tools'
+          test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
       - name: Prepare existing website and Capacitor
         shell: bash
         run: |
