@@ -1048,8 +1048,10 @@ function reorderWord(state, wordId, offset) {
 function unitPercent(unit) { return Math.round((unit.reviewSlots || []).reduce((a, b) => a + b, 0) * 1000) / 10; }
 function serializeBackup(state) {
   if (!validateState(state)) throw new Error('無法備份：資料格式異常');
-  return JSON.stringify({ format: 'vocab-app-backup', exportedAt: new Date().toISOString(),
-    unitProficiencySnapshot: state.units.map(unit => ({unitId:unit.id, percent:unitPercent(unit)})), data: state }, null, 2);
+  const text = JSON.stringify({ format: 'vocab-app-backup', exportedAt: new Date().toISOString(),
+    unitProficiencySnapshot: state.units.map(unit => ({unitId:unit.id, percent:unitPercent(unit)})), data: state });
+  if (new Blob([text]).size > 20 * 1024 * 1024) throw new Error('備份超過 20 MiB 還原上限，未產生不可還原的檔案；原資料不受影響');
+  return text;
 }
 
 
@@ -2266,17 +2268,18 @@ function readTextFile(file) {
     reader.readAsText(file, 'utf-8');
   });
 }
-function downloadFile(content, filename, mime) {
-  // Android 原生包裝器接管匯出：直接開啟「儲存檔案」系統介面。
-  if (window.VocabNative && typeof window.VocabNative.saveFile === 'function') {
-    window.VocabNative.saveFile(filename, mime, content);
-    return;
+async function downloadFile(content, filename, mime) {
+  if (window.Capacitor?.isNativePlatform()) {
+    if (typeof window.VocabNative?.saveFile !== 'function') throw new Error('Android 原生匯出插件未載入');
+    const result = await window.VocabNative.saveFile(filename, mime, content);
+    return result;
   }
   const blob = new Blob([content], {type:mime});
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url; a.download = filename; document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 30000);
+  return { saved: false, browserDownload: true };
 }
 function openCopyDialog() {
   if (!selectedUnitIds.size) return message('請先勾選來源單元', true);
@@ -2346,11 +2349,16 @@ function openMoveDialog() {
   $('moveQuantity').textContent = selectedWordIds.size;
   openDialog($('moveDialog'));
 }
-function exportJSON() {
+async function exportJSON() {
+  const button = $('backupButton');
+  if (button.disabled) return;
+  button.disabled = true;
   try {
-    downloadFile(serializeBackup(state), `單字卡備份_${new Date().toISOString().slice(0, 10)}.json`, 'application/json;charset=utf-8');
-    message('已送出 JSON 備份；請確認檔案已真正儲存');
-  } catch (error) { message(error.message, true); }
+    const filename = `單字卡備份_${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
+    const result = await downloadFile(serializeBackup(state), filename, 'application/json;charset=utf-8');
+    message(result.saved ? '備份已儲存：' + (result.path || filename) : result.browserDownload ? '已開始下載，請確認檔案已儲存' : '已取消備份');
+  } catch (error) { message('備份失敗：' + (error?.message || error), true); }
+  finally { button.disabled = false; }
 }
 
 
@@ -2998,11 +3006,16 @@ $('mergeButton').addEventListener('click', () => $('mergeFileInput').click());
 $('mergeFileInput').addEventListener('change', async event => {
   await mergeJSON(event.target.files?.[0]); event.target.value='';
 });
-$('txtButton').addEventListener('click', () => {
+$('txtButton').addEventListener('click', async () => {
+  const button = $('txtButton');
+  if (button.disabled) return;
+  button.disabled = true;
   try {
-    downloadFile(exportTXT(state), `單字清單_${new Date().toISOString().slice(0,10)}.txt`, 'text/plain;charset=utf-8');
-    message('已開始下載 TXT，請確認檔案已儲存');
-  } catch (error) { message(error.message, true); }
+    const filename = `單字清單_${new Date().toISOString().replace(/[:.]/g, '-')}.txt`;
+    const result = await downloadFile(exportTXT(state), filename, 'text/plain;charset=utf-8');
+    message(result.saved ? 'TXT 已儲存：' + (result.path || filename) : result.browserDownload ? '已開始下載 TXT，請確認檔案已儲存' : '已取消匯出');
+  } catch (error) { message('匯出失敗：' + (error?.message || error), true); }
+  finally { button.disabled = false; }
 });
 $('copyForm').addEventListener('submit', event => {
   event.preventDefault();

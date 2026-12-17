@@ -29,6 +29,8 @@ jobs:
           sdkmanager --version
           test -f "$ANDROID_HOME/platforms/android-35/android.jar"
           test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
+      - name: Test backup contract
+        run: node test-backup.cjs
       - name: Prepare existing website and Capacitor
         shell: bash
         run: |
@@ -51,12 +53,9 @@ jobs:
             const plugin = name => cap.Plugins?.[name] || (typeof cap.registerPlugin === 'function' ? cap.registerPlugin(name) : null);
             window.VocabNative = {
               async saveFile(filename, mime, content) {
-                try {
-                  const backup = plugin('NolenBackup');
-                  if (!backup) throw new Error('原生備份插件未載入');
-                  const result = await backup.saveFile({filename:String(filename), mime:String(mime), content:String(content)});
-                  if (result.saved) alert('檔案已儲存：' + filename);
-                } catch (e) { alert('匯出失敗：' + (e?.message || e)); }
+                const backup = plugin('NolenBackup');
+                if (!backup) throw new Error('原生備份插件未載入');
+                return await backup.saveFile({filename:String(filename), mime:String(mime), content:String(content)});
               }
             };
             const tts = plugin('TextToSpeech');
@@ -120,9 +119,15 @@ jobs:
           EOF
           cat > "$JAVA_DIR/NolenBackupPlugin.java" <<'EOF'
           package io.github.meowwei2008.nolen;
+          
           import android.app.Activity;
+          import android.content.ContentResolver;
+          import android.content.ContentValues;
           import android.content.Intent;
           import android.net.Uri;
+          import android.os.Build;
+          import android.os.Environment;
+          import android.provider.MediaStore;
           import androidx.activity.result.ActivityResult;
           import com.getcapacitor.JSObject;
           import com.getcapacitor.Plugin;
@@ -131,45 +136,90 @@ jobs:
           import com.getcapacitor.annotation.ActivityCallback;
           import com.getcapacitor.annotation.CapacitorPlugin;
           import java.io.OutputStream;
+          import java.io.OutputStreamWriter;
           import java.nio.charset.StandardCharsets;
-
+          import java.util.concurrent.atomic.AtomicBoolean;
+          
           @CapacitorPlugin(name = "NolenBackup")
           public class NolenBackupPlugin extends Plugin {
-              private boolean busy = false;
+              private final AtomicBoolean busy = new AtomicBoolean(false);
+          
               @PluginMethod
               public void saveFile(PluginCall call) {
-                  if (busy) { call.reject("已有儲存作業進行中"); return; }
                   String filename = call.getString("filename");
                   String content = call.getString("content");
-                  String mime = call.getString("mime", "application/octet-stream");
-                  if (filename == null || content == null) { call.reject("缺少檔名或內容"); return; }
-                  Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
-                  intent.addCategory(Intent.CATEGORY_OPENABLE);
-                  intent.setType(mime.split(";", 2)[0]);
-                  intent.putExtra(Intent.EXTRA_TITLE, filename);
-                  busy = true;
-                  try { startActivityForResult(call, intent, "onFileChosen"); }
-                  catch (Exception e) { busy = false; call.reject("無法開啟儲存介面", e); }
-              }
-              @ActivityCallback
-              private void onFileChosen(PluginCall call, ActivityResult result) {
-                  busy = false;
-                  if (call == null) return;
-                  JSObject response = new JSObject();
-                  if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null) {
-                      response.put("saved", false);
-                      call.resolve(response);
+                  String mime = call.getString("mime", "application/octet-stream").split(";", 2)[0];
+                  if (filename == null || filename.isEmpty() || filename.contains("/") || filename.contains("\\") || content == null) {
+                      call.reject("缺少有效檔名或內容"); return;
+                  }
+                  if (!busy.compareAndSet(false, true)) { call.reject("已有儲存作業進行中"); return; }
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      // Do not launch a picker or retain a large PluginCall in Activity state.
+                      saveToDownloads(call, filename, mime, content);
                       return;
                   }
-                  Uri uri = result.getData().getData();
-                  if (uri == null) { call.reject("無法取得儲存位置"); return; }
-                  try (OutputStream out = getContext().getContentResolver().openOutputStream(uri, "wt")) {
+                  try {
+                      Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                      intent.addCategory(Intent.CATEGORY_OPENABLE);
+                      intent.setType(mime);
+                      intent.putExtra(Intent.EXTRA_TITLE, filename);
+                      startActivityForResult(call, intent, "onFileChosen");
+                  } catch (Exception e) { busy.set(false); call.reject("無法開啟儲存介面", e); }
+              }
+          
+              private void writeUtf8(ContentResolver resolver, Uri uri, String content) throws Exception {
+                  try (OutputStream out = resolver.openOutputStream(uri, "wt")) {
                       if (out == null) throw new IllegalStateException("無法開啟檔案");
-                      out.write(call.getString("content", "").getBytes(StandardCharsets.UTF_8));
-                      out.flush();
-                  } catch (Exception e) { call.reject("寫入檔案失敗", e); return; }
-                  response.put("saved", true);
-                  call.resolve(response);
+                      try (OutputStreamWriter writer = new OutputStreamWriter(out, StandardCharsets.UTF_8)) {
+                          writer.write(content);
+                      }
+                  }
+              }
+          
+              private void saveToDownloads(PluginCall call, String filename, String mime, String content) {
+                  Uri uri = null;
+                  ContentResolver resolver = getContext().getContentResolver();
+                  try {
+                      ContentValues values = new ContentValues();
+                      values.put(MediaStore.MediaColumns.DISPLAY_NAME, filename);
+                      values.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                      values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Nolen");
+                      values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                      uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                      if (uri == null) throw new IllegalStateException("無法建立備份檔");
+                      writeUtf8(resolver, uri, content);
+                      ContentValues completed = new ContentValues();
+                      completed.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                      if (resolver.update(uri, completed, null, null) != 1) throw new IllegalStateException("無法完成備份");
+                      JSObject response = new JSObject();
+                      response.put("saved", true);
+                      response.put("path", "Download/Nolen/" + filename);
+                      call.resolve(response);
+                  } catch (Exception e) {
+                      if (uri != null) {
+                          try { resolver.delete(uri, null, null); } catch (Exception ignored) {}
+                      }
+                      call.reject("備份寫入失敗：" + e.getMessage(), e);
+                  } finally { busy.set(false); }
+              }
+          
+              @ActivityCallback
+              private void onFileChosen(PluginCall call, ActivityResult result) {
+                  try {
+                      if (call == null) return;
+                      JSObject response = new JSObject();
+                      if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null) {
+                          response.put("saved", false); call.resolve(response); return;
+                      }
+                      Uri uri = result.getData().getData();
+                      if (uri == null) { call.reject("無法取得儲存位置"); return; }
+                      String content = call.getString("content");
+                      if (content == null) { call.reject("備份內容遺失，請重試"); return; }
+                      writeUtf8(getContext().getContentResolver(), uri, content);
+                      response.put("saved", true);
+                      call.resolve(response);
+                  } catch (Exception e) { if (call != null) call.reject("寫入檔案失敗", e); }
+                  finally { busy.set(false); }
               }
           }
           EOF
@@ -192,26 +242,35 @@ jobs:
           import re
           p = Path('android/app/build.gradle')
           s = p.read_text()
-          s, a = re.subn(r'versionCode\s+\d+', 'versionCode 2', s, count=1)
-          s, b = re.subn(r'versionName\s+["\'][^"\']+["\']', 'versionName "1.6.31-android.2"', s, count=1)
+          s, a = re.subn(r'versionCode\s+\d+', 'versionCode 6', s, count=1)
+          s, b = re.subn(r'versionName\s+["\'][^"\']+["\']', 'versionName "1.6.32-android.6"', s, count=1)
           assert a == b == 1
           p.write_text(s)
           PY
           npx cap sync android
       - name: Compile and verify debug APK
         shell: bash
+        env:
+          NOLEN_DEBUG_KEYSTORE_B64: ${{ secrets.NOLEN_DEBUG_KEYSTORE_B64 }}
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/nolen-android/android"
           chmod +x gradlew
+          # Optional original Android debug keystore (standard android password).
+          # Do not create a replacement key and claim that it can update old installs.
+          if [ -n "${NOLEN_DEBUG_KEYSTORE_B64:-}" ]; then
+            mkdir -p "$HOME/.android"
+            printf '%s' "$NOLEN_DEBUG_KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
+            chmod 600 "$HOME/.android/debug.keystore"
+          fi
           ./gradlew --no-daemon assembleDebug
           APK=app/build/outputs/apk/debug/app-debug.apk
           test -s "$APK"
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$APK"
           mkdir -p "$GITHUB_WORKSPACE/apk-output"
-          cp "$APK" "$GITHUB_WORKSPACE/apk-output/Nolen-Android-backup-fix.apk"
+          cp "$APK" "$GITHUB_WORKSPACE/apk-output/Nolen-Android-v1.6.32-backup.apk"
       - uses: actions/upload-artifact@v4
         with:
-          name: Nolen-Android-backup-fix
-          path: apk-output/Nolen-Android-backup-fix.apk
+          name: Nolen-Android-v1.6.32-backup
+          path: apk-output/Nolen-Android-v1.6.32-backup.apk
           if-no-files-found: error
